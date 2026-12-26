@@ -71,21 +71,26 @@
 //! **Rounding.** Every coefficient is computed in rounded interval arithmetic
 //! ([`Ivl`]): the surface's homogeneous control points and a non-rational trim's control
 //! points enter exactly (`Nurbs::of` and `NurbsCurve::of` copy them; a weight 1 multiplies
-//! exactly), the basis functions' derivatives are rounded intervals ([`ders_basis`]), and so
+//! exactly), the basis functions' derivatives are rounded intervals, and so
 //! is every sum and product after them. A NaN or an infinite bound clears nothing.
 //!
 //! Deviations: not upstream. No recursion: a queue of pieces, at most
-//! [`MAX_PIECES`] enclosed and each halved at most [`MAX_HALVINGS`] times; cancellation is
+//! [`MAX_PIECES`] enclosed and each halved at most [`MAX_HALVINGS`] times. Every piece in the
+//! queue is still to be enclosed, so a search whose queue no longer fits what is left of the
+//! pieces ends there, with the answer it would come to (solidcraft#40550); cancellation is
 //! polled once per piece. A rational trim and a trim on a procedural blend (whose NURBS
 //! net only approximates its positions) are not certified (the caller reports as before).
 //! A trim the bound fails to clear costs every piece the budget allows (up to
-//! [`MAX_PIECES`] enclosures) before the solution is reported.
+//! [`MAX_PIECES`] enclosures) before the solution is reported, unless the image is
+//! certified to miss the bound at the middle of a piece that does not clear
+//! ([`middle_refutes`], tangency-labs/solidcraft#255): no piece holding that point can
+//! clear, so the halving would end not certified too, and it is not certified there.
 
 use std::collections::VecDeque;
 
 use crate::blend::fillet_section::interval::{round_up, Ivl};
 use crate::blend::fillet_section::series::V3;
-use crate::blend::fillet_section::station::{as_b_spline, ders_basis, span, Nurbs};
+use crate::blend::fillet_section::station::{as_b_spline, span, Nurbs};
 use crate::error::Result;
 use crate::kernel::Kernel;
 use crate::nurbs::b_spline_curve::p1::BSplineCurve;
@@ -140,7 +145,7 @@ pub(crate) fn radius_clears_on_surface(
     hi: f64,
     tol: f64,
 ) -> Result<bool> {
-    image_clears(k, trim, surface, lo, hi, ImageBound::Radius(tol))
+    image_clears(k, trim, surface, lo, hi, ImageBound::Radius(tol), &mut 0)
 }
 
 /// Whether the image of the UV trim `trim` on `surface`, the 3D curve `S(c(t))`, moves at
@@ -163,7 +168,7 @@ pub(crate) fn speed_clears_on_surface(
     hi: f64,
     tol: f64,
 ) -> Result<bool> {
-    image_clears(k, trim, surface, lo, hi, ImageBound::Speed(tol))
+    image_clears(k, trim, surface, lo, hi, ImageBound::Speed(tol), &mut 0)
 }
 
 /// What a trim's image must clear on every piece: a radius of curvature or a speed in the
@@ -186,7 +191,8 @@ impl ImageBound {
 }
 
 /// [`radius_clears_on_surface`] and [`speed_clears_on_surface`]: the pieces, halved breadth
-/// first, each enclosed on every surface piece it meets ([`piece_clears`]).
+/// first, each enclosed on every surface piece it meets ([`piece_clears`]). `enclosed`
+/// counts the pieces enclosed (none where the answer was kept, [`memo`]).
 fn image_clears(
     k: &Kernel,
     trim: &BSplineCurve,
@@ -194,6 +200,7 @@ fn image_clears(
     lo: f64,
     hi: f64,
     bound: ImageBound,
+    enclosed: &mut usize,
 ) -> Result<bool> {
     // (written to accept: a NaN fails)
     let ordered = lo <= hi;
@@ -236,8 +243,10 @@ fn image_clears(
     if let Some(hit) = memo::get(k, key)? {
         return Ok(hit);
     }
-    let (clears, polls) = image_clears_on(k, &curve, &net, lo, hi, bound)?;
-    memo::put(k, key, clears, polls);
+    // (each piece enclosed polls the stop once)
+    let before = *enclosed;
+    let clears = image_clears_on(k, &curve, &net, lo, hi, bound, enclosed)?;
+    memo::put(k, key, clears, *enclosed - before);
     Ok(clears)
 }
 
@@ -249,7 +258,8 @@ fn image_clears_on(
     lo: f64,
     hi: f64,
     bound: ImageBound,
-) -> Result<(bool, usize)> {
+    enclosed: &mut usize,
+) -> Result<bool> {
     let mut cuts = vec![lo];
     for &x in &curve.u {
         if x > lo && x < hi && cuts.last().is_some_and(|&l| x > l) {
@@ -262,56 +272,42 @@ fn image_clears_on(
         .zip(cuts.iter().skip(1))
         .map(|(&a, &b)| (a, b, 0))
         .collect();
-    let mut enclosed = 0usize;
     // the answers of the pieces at the front of the queue, worked out beside each other
-    let mut ahead: VecDeque<Option<bool>> = VecDeque::new();
-    let mut doom_looked = false;
+    let mut ahead: VecDeque<Verdict> = VecDeque::new();
     while let Some((a, b, halvings)) = pieces.pop_front() {
         k.check_cancelled(OP)?;
-        enclosed += 1;
-        if enclosed > MAX_PIECES {
-            return Ok((false, enclosed));
-        }
-        // Past the budget with the pieces queued, the queue runs out of budget before any
-        // piece pushed from now is taken. Unless one of those it takes could end it first (a
-        // piece that may not be halved again), it ends with `false` at the budget's last
-        // piece, its stops polled as many times as it would have taken pieces.
-        if !doom_looked && enclosed + pieces.len() > MAX_PIECES {
-            doom_looked = true;
-            let ends_early = |&(a, b, halvings): &(f64, f64, u32)| {
-                let m = 0.5 * (a + b);
-                halvings >= MAX_HALVINGS || !(a < m && m < b)
-            };
-            let taken = MAX_PIECES - enclosed;
-            if !ends_early(&(a, b, halvings)) && !pieces.iter().take(taken).any(ends_early) {
-                for _ in 0..=taken {
-                    k.check_cancelled(OP)?;
-                }
-                return Ok((false, MAX_PIECES + 1));
-            }
+        *enclosed += 1;
+        // (each piece still in the queue is one more to enclose)
+        if *enclosed + pieces.len() > MAX_PIECES {
+            return Ok(false);
         }
         // a piece whose rounded (u, v) range runs off the surface's knots (easy near a pole
         // on the domain's boundary) is halved like one that does not clear
-        let clears = if let Some(clears) = ahead.pop_front() {
-            clears
+        let verdict = if let Some(verdict) = ahead.pop_front() {
+            verdict
         } else {
             ahead = pieces_ahead(k, curve, net, (a, b), &pieces, bound);
             ahead
                 .pop_front()
                 .unwrap_or_else(|| piece_clears(curve, net, a, b, bound))
         };
-        if clears == Some(true) {
-            continue;
+        match verdict {
+            Verdict::Clears => continue,
+            // both halves hold the middle, and so does one half of each piece halved from
+            // them; none of those can clear ([`middle_refutes`]), so the halving would end
+            // not certified too, only at the budget or the halvings
+            Verdict::Refuted => return Ok(false),
+            Verdict::Halve => {}
         }
         let m = 0.5 * (a + b);
         let splits = a < m && m < b;
         if halvings >= MAX_HALVINGS || !splits {
-            return Ok((false, enclosed));
+            return Ok(false);
         }
         pieces.push_back((a, m, halvings + 1));
         pieces.push_back((m, b, halvings + 1));
     }
-    Ok((true, enclosed))
+    Ok(true)
 }
 
 /// How many pieces [`pieces_ahead`] works out at once.
@@ -328,7 +324,7 @@ fn pieces_ahead(
     first: (f64, f64),
     queued: &VecDeque<(f64, f64, u32)>,
     bound: ImageBound,
-) -> VecDeque<Option<bool>> {
+) -> VecDeque<Verdict> {
     if queued.is_empty() || crate::beside::declines(k) {
         return VecDeque::new();
     }
@@ -337,9 +333,9 @@ fn pieces_ahead(
         .take(AHEAD)
         .collect();
     crate::beside::work_beside(k, batch.len(), |_, i| {
-        batch
-            .get(i)
-            .and_then(|&(a, b)| piece_clears(curve, net, a, b, bound))
+        batch.get(i).map_or(Verdict::Halve, |&(a, b)| {
+            piece_clears(curve, net, a, b, bound)
+        })
     })
     .map(|made| made.into_iter().map(|(clears, _)| clears).collect())
     .unwrap_or_default()
@@ -571,21 +567,54 @@ fn jacobian_over(net: &Nurbs, ur: Ivl, vr: Ivl) -> Option<f64> {
         Some(Ivl::checked(x.lo.max(a), x.hi.min(b)))
     };
     let mut worst = 0.0_f64;
+    let p_len = net.p + 1;
+    let q_len = net.q + 1;
+    let mut nu_stack = [Ivl::from(0.0); 2 * 8];
+    let mut nv_stack = [Ivl::from(0.0); 2 * 8];
+    let mut nu_heap = Vec::new();
+    let mut nv_heap = Vec::new();
+    let nu_buf: &mut [Ivl] = if net.p <= 7 {
+        nu_stack.get_mut(..2 * p_len)?
+    } else {
+        nu_heap.resize(2 * p_len, Ivl::from(0.0));
+        &mut nu_heap
+    };
+    let nv_buf: &mut [Ivl] = if net.q <= 7 {
+        nv_stack.get_mut(..2 * q_len)?
+    } else {
+        nv_heap.resize(2 * q_len, Ivl::from(0.0));
+        &mut nv_heap
+    };
     for &ku in &us {
         for &kv in &vs {
-            let nu = ders_basis(&net.u, ku, net.p, clamp(ur, &net.u, ku)?, 1);
-            let nv = ders_basis(&net.v, kv, net.q, clamp(vr, &net.v, kv)?, 1);
-            let basis =
-                |m: &Vec<Vec<Ivl>>, a: usize, i: usize| m.get(a).and_then(|r| r.get(i)).copied();
+            crate::nurbs::curve_enclosure::ders_basis_ivl_into_slice(
+                &net.u,
+                ku,
+                net.p,
+                clamp(ur, &net.u, ku)?,
+                1,
+                nu_buf,
+            );
+            crate::nurbs::curve_enclosure::ders_basis_ivl_into_slice(
+                &net.v,
+                kv,
+                net.q,
+                clamp(vr, &net.v, kv)?,
+                1,
+                nv_buf,
+            );
             let mut h = [[[Ivl::from(0.0); 4]; 2]; 2];
             for (a, row) in h.iter_mut().enumerate() {
+                let nu_row = a * p_len;
                 for (b, hab) in row.iter_mut().enumerate() {
+                    let nv_row = b * q_len;
                     for i in 0..=net.p {
+                        let nui = nu_buf.get(nu_row + i).copied()?;
                         for j in 0..=net.q {
                             let li = 4
                                 * ((ku + i).checked_sub(net.p)? * net.nv
                                     + (kv + j).checked_sub(net.q)?);
-                            let c = basis(&nu, a, i)? * basis(&nv, b, j)?;
+                            let c = nui * nv_buf.get(nv_row + j).copied()?;
                             for (e, he) in hab.iter_mut().enumerate() {
                                 *he = *he + c * Ivl::from(*net.pw.get(li + e)?);
                             }
@@ -614,17 +643,21 @@ fn jacobian_over(net: &Nurbs, ur: Ivl, vr: Ivl) -> Option<f64> {
     Some(worst)
 }
 
-/// One piece `[a, b]` of the trim (inside one of its knot spans): `Some(true)` where the
-/// bound clears its tolerance on every surface piece the trim's points can lie on,
-/// `Some(false)` where it does not (or the piece meets too many surface pieces), `None`
-/// where the piece's parameter range runs off the surface's knots.
-fn piece_clears(
-    curve: &NurbsCurve,
-    net: &Nurbs,
-    a: f64,
-    b: f64,
-    bound: ImageBound,
-) -> Option<bool> {
+/// What [`piece_clears`] shows of one piece of the trim.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Verdict {
+    /// The bound clears its tolerance on every surface piece the trim's points can lie on.
+    Clears,
+    /// It does not on one of them, the piece meets too many surface pieces, or its
+    /// parameter range runs off the surface's knots: halve it.
+    Halve,
+    /// The image at the piece's middle is certified to miss the tolerance on a surface
+    /// piece that holds the middle's (u, v) point ([`middle_refutes`]).
+    Refuted,
+}
+
+/// One piece `[a, b]` of the trim (inside one of its knot spans), as [`Verdict`] says.
+fn piece_clears(curve: &NurbsCurve, net: &Nurbs, a: f64, b: f64, bound: ImageBound) -> Verdict {
     let m = 0.5 * (a + b);
     let gap = if b - m > m - a { b - m } else { m - a };
     let h = Ivl::from(round_up(gap));
@@ -650,7 +683,7 @@ fn piece_clears(
         None => curve_derivs_over(curve, Ivl::from(m), curve.p, Some(span_t)),
     };
     let Ok(d) = derivs else {
-        return Some(false);
+        return Verdict::Halve;
     };
     // the trim's power coefficients in s: D_j h^j / j!
     let (mut cu, mut cv) = (Poly::new(), Poly::new());
@@ -663,21 +696,26 @@ fn piece_clears(
         cv.push(dj.y * scale);
     }
     let Some((ur, vr)) = piece_range(curve, span_t, (range(&cu), range(&cv))) else {
-        return Some(false);
+        return Verdict::Halve;
     };
-    let us = spans_met(&net.u, net.p, net.nu, ur)?;
-    let vs = spans_met(&net.v, net.q, net.nv, vr)?;
+    let (Some(us), Some(vs)) = (
+        spans_met(&net.u, net.p, net.nu, ur),
+        spans_met(&net.v, net.q, net.nv, vr),
+    ) else {
+        return Verdict::Halve;
+    };
     if us.len() * vs.len() > MAX_PATCHES {
-        return Some(false);
+        return Verdict::Halve;
     }
     for &ku in &us {
         for &kv in &vs {
-            if !patch_clears(net, ku, kv, &cu, &cv, ur, vr, bound, h) {
-                return Some(false);
+            let verdict = patch_clears(net, ku, kv, &cu, &cv, ur, vr, bound, h);
+            if verdict != Verdict::Clears {
+                return verdict;
             }
         }
     }
-    Some(true)
+    Verdict::Clears
 }
 
 /// The control point (as `x, y, z`) at the end of the polynomial `curve` that the parameter
@@ -763,7 +801,10 @@ fn spans_met(knots: &[f64], p: usize, n: usize, x: Ivl) -> Option<Vec<usize>> {
 
 /// Whether the bound clears its tolerance with the surface's polynomial piece `(ku, kv)`
 /// composed with the trim piece `(cu, cv)` (power coefficients in `s`; `ur`, `vr` their
-/// ranges; `h` the piece's half-length rounded up, `t = m + h s`).
+/// ranges; `h` the piece's half-length rounded up, `t = m + h s`): [`Verdict::Clears`],
+/// or where it does not, [`Verdict::Refuted`] if the surface piece's closed (u, v) box
+/// holds the enclosure of the trim's point at `s = 0` and [`middle_refutes`] there, else
+/// [`Verdict::Halve`].
 #[allow(clippy::too_many_arguments)]
 fn patch_clears(
     net: &Nurbs,
@@ -775,7 +816,7 @@ fn patch_clears(
     vr: Ivl,
     bound: ImageBound,
     h: Ivl,
-) -> bool {
+) -> Verdict {
     let clamp = |x: f64, lo: f64, hi: f64| {
         if x < lo {
             lo
@@ -791,17 +832,43 @@ fn patch_clears(
         net.v.get(kv),
         net.v.get(kv + 1),
     ) else {
-        return false;
+        return Verdict::Halve;
     };
     let (u0, v0) = (clamp(ur.mid(), u_a, u_b), clamp(vr.mid(), v_a, v_b));
-    let nu = ders_basis(&net.u, ku, net.p, Ivl::from(u0), net.p);
-    let nv = ders_basis(&net.v, kv, net.q, Ivl::from(v0), net.q);
-    let at = |m: &Vec<Vec<Ivl>>, i: usize, j: usize| {
-        m.get(i)
-            .and_then(|r| r.get(j))
-            .copied()
-            .unwrap_or_else(Ivl::whole)
+    let p_len = net.p + 1;
+    let q_len = net.q + 1;
+    let mut nu_stack = [Ivl::from(0.0); 8 * 8];
+    let mut nv_stack = [Ivl::from(0.0); 8 * 8];
+    let mut nu_heap = Vec::new();
+    let mut nv_heap = Vec::new();
+    let nu_buf: &mut [Ivl] = if net.p <= 7 {
+        nu_stack.get_mut(..p_len * p_len).unwrap_or(&mut [])
+    } else {
+        nu_heap.resize(p_len * p_len, Ivl::from(0.0));
+        &mut nu_heap
     };
+    let nv_buf: &mut [Ivl] = if net.q <= 7 {
+        nv_stack.get_mut(..q_len * q_len).unwrap_or(&mut [])
+    } else {
+        nv_heap.resize(q_len * q_len, Ivl::from(0.0));
+        &mut nv_heap
+    };
+    crate::nurbs::curve_enclosure::ders_basis_ivl_into_slice(
+        &net.u,
+        ku,
+        net.p,
+        Ivl::from(u0),
+        net.p,
+        nu_buf,
+    );
+    crate::nurbs::curve_enclosure::ders_basis_ivl_into_slice(
+        &net.v,
+        kv,
+        net.q,
+        Ivl::from(v0),
+        net.q,
+        nv_buf,
+    );
     // the homogeneous Taylor coefficients H[a][b] / (a! b!) at (u0, v0)
     let mut taylor = vec![vec![[Ivl::from(0.0); 4]; net.q + 1]; net.p + 1];
     let mut fa = 1.0_f64;
@@ -809,16 +876,19 @@ fn patch_clears(
         if a > 0 {
             fa *= a as f64;
         }
+        let nu_row = a * p_len;
         let mut fb = 1.0_f64;
         for (b, hab) in row.iter_mut().enumerate() {
             if b > 0 {
                 fb *= b as f64;
             }
+            let nv_row = b * q_len;
             let mut h = [Ivl::from(0.0); 4];
             for i in 0..=net.p {
+                let nui = nu_buf.get(nu_row + i).copied().unwrap_or_else(Ivl::whole);
                 for j in 0..=net.q {
                     let li = 4 * ((ku + i - net.p) * net.nv + (kv + j - net.q));
-                    let c = at(&nu, a, i) * at(&nv, b, j);
+                    let c = nui * nv_buf.get(nv_row + j).copied().unwrap_or_else(Ivl::whole);
                     for (e, he) in h.iter_mut().enumerate() {
                         let pw = net.pw.get(li + e).copied().unwrap_or(f64::NAN);
                         *he = *he + c * Ivl::from(pw);
@@ -863,7 +933,7 @@ fn patch_clears(
     for (a, row) in taylor.iter().enumerate() {
         for (b, hab) in row.iter().enumerate() {
             let (Some(pa), Some(pb)) = (du.get(a), dv.get(b)) else {
-                return false;
+                return Verdict::Halve;
             };
             let basis = mul(pa, pb);
             for ((qe, &he), &se) in q.iter_mut().zip(hab.iter()).zip(s0.iter()) {
@@ -873,14 +943,27 @@ fn patch_clears(
             add_into(&mut w, &basis, hab[3]);
         }
     }
-    polynomial_image_clears(q, &w, h, bound)
+    if polynomial_image_clears(&q, &w, h, bound) {
+        return Verdict::Clears;
+    }
+    // the trim's point at the piece's middle, enclosed
+    let (Some(&pu), Some(&pv)) = (cu.first(), cv.first()) else {
+        return Verdict::Halve;
+    };
+    // (written to accept: a NaN fails)
+    let on_patch = pu.lo >= u_a && pu.hi <= u_b && pv.lo >= v_a && pv.hi <= v_b;
+    if on_patch && middle_refutes(&q, &w, h, bound) {
+        Verdict::Refuted
+    } else {
+        Verdict::Halve
+    }
 }
 
-fn polynomial_image_clears(q: [Poly; 3], w: &Poly, h: Ivl, bound: ImageBound) -> bool {
+fn polynomial_image_clears(q: &[Poly; 3], w: &Poly, h: Ivl, bound: ImageBound) -> bool {
     let wd = deriv(w);
-    let n: [Poly; 3] = q.map(|qe| {
-        let mut ne = mul(&deriv(&qe), w);
-        add_into(&mut ne, &mul(&qe, &wd), Ivl::from(-1.0));
+    let n: [Poly; 3] = q.each_ref().map(|qe| {
+        let mut ne = mul(&deriv(qe), w);
+        add_into(&mut ne, &mul(qe, &wd), Ivl::from(-1.0));
         ne
     });
 
@@ -941,6 +1024,65 @@ fn polynomial_image_clears(q: [Poly; 3], w: &Poly, h: Ivl, bound: ImageBound) ->
     let lhs = (speed_lo * speed_lo * speed_lo).lo;
     let rhs = (Ivl::from(tol) * Ivl::from(turn.hi)).hi;
     lhs.is_finite() && rhs.is_finite() && lhs >= rhs
+}
+
+/// Whether the image `g = Q / W` of a composed piece (as [`polynomial_image_clears`]
+/// takes it, `t = m + h s`) is certified to miss the bound at `s = 0` itself: a radius
+/// below the tolerance there, `|N|^3 < tol W^2 |N x N'|` (the radius is
+/// `|g'|^3 / |g' x g''| = |N|^3 / (W^2 |N x N'|)`), or a speed in `t` below it,
+/// `|N| / (W^2 h) < tol`. `N(0)` and `N'(0)` come from the coefficients of `s^0..s^2`
+/// (`N = Q' W - Q W'`, `N' = Q'' W - Q W''`), in rounded intervals: the refutation takes
+/// the upper bound of the side that must be small and the lower bound of the other.
+///
+/// Where it holds at the trim's point `c(m)` on a surface piece whose closed (u, v) box
+/// holds `c(m)`, no trim piece that holds `m` clears ([`image_clears`]): such a piece's
+/// (u, v) range holds `c(m)` and so meets that surface piece ([`spans_met`] includes a
+/// box's edges), and the bound [`polynomial_image_clears`] takes over all of its `s` is
+/// at most the composition's radius (or speed) at `m`, the same in every parameter (in
+/// `t` for the speed). Where `c(m)` lies on the box's edge the composition is the
+/// surface from that side only, and that side is enough: every such trim piece meets the
+/// box and does not clear on it, whatever it does on the box beyond the edge.
+fn middle_refutes(q: &[Poly; 3], w: &Poly, h: Ivl, bound: ImageBound) -> bool {
+    let c = |p: &Poly, j: usize| p.get(j).copied().unwrap_or_else(|| Ivl::from(0.0));
+    let (w0, w1, w2) = (c(w, 0), c(w, 1), c(w, 2));
+    let two = Ivl::from(2.0);
+    let n0 = q.each_ref().map(|qe| c(qe, 1) * w0 - c(qe, 0) * w1);
+    let n1 = q.each_ref().map(|qe| two * (c(qe, 2) * w0 - c(qe, 0) * w2));
+    let finite = w0.is_finite() && n0.iter().chain(&n1).all(|x| x.is_finite());
+    // (written to accept: a NaN fails)
+    let positive = w0.lo > 0.0;
+    if !finite || !positive {
+        return false;
+    }
+    // W(0)^2 is at least this
+    let w_sq = Ivl::from(w0.lo) * Ivl::from(w0.lo);
+    let norm = |v: &[Ivl; 3], of: fn(Ivl) -> f64| {
+        v.iter()
+            .map(|&x| Ivl::from(of(x)) * Ivl::from(of(x)))
+            .fold(Ivl::from(0.0), |s, x| s + x)
+            .sqrt()
+    };
+    // |N(0)| is at most this
+    let speed_hi = Ivl::from(norm(&n0, Ivl::mag).hi);
+    match bound {
+        ImageBound::Speed(tol) => {
+            // |g'| in t at m: |N| / (W^2 h), h the exact scale of s
+            let in_t = (speed_hi / (w_sq * h)).hi;
+            in_t.is_finite() && in_t < tol
+        }
+        ImageBound::Radius(tol) => {
+            let cross = [
+                n0[1] * n1[2] - n0[2] * n1[1],
+                n0[2] * n1[0] - n0[0] * n1[2],
+                n0[0] * n1[1] - n0[1] * n1[0],
+            ];
+            // |N(0) x N'(0)| is at least this
+            let turn_lo = Ivl::from(norm(&cross, Ivl::mig).lo);
+            let lhs = (speed_hi * speed_hi * speed_hi).hi;
+            let rhs = (Ivl::from(tol) * w_sq * turn_lo).lo;
+            lhs.is_finite() && rhs.is_finite() && lhs < rhs
+        }
+    }
 }
 
 /// The product of two polynomials.
@@ -1059,7 +1201,8 @@ fn radius_clears_in_space_on(
     while let Some((a, b, depth)) = pieces.pop_front() {
         k.check_cancelled(OP)?;
         count += 1;
-        if count > MAX_PIECES {
+        // (each piece still in the queue is one more to enclose)
+        if count + pieces.len() > MAX_PIECES {
             return Ok((false, count));
         }
         let m = 0.5 * (a + b);
@@ -1077,7 +1220,7 @@ fn radius_clears_in_space_on(
             }
         }
         let one: Poly = vec![Ivl::from(1.0)];
-        if polynomial_image_clears(q, &one, h, ImageBound::Radius(tol)) {
+        if polynomial_image_clears(&q, &one, h, ImageBound::Radius(tol)) {
             continue;
         }
         if depth >= MAX_HALVINGS || !(a < m && m < b) {
@@ -1189,9 +1332,102 @@ mod memo {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::geom::vector3d::Vec3;
     use crate::kernel::CancelToken;
+    use crate::nurbs::b_spline_curve::p1::{BSplineCurveForm, CanonicalData, KnotType};
+    use crate::nurbs::b_spline_surface::BSplineSurface;
     use crate::nurbs::crv_basic::Curve as NurbCurve;
     use crate::nurbs::math::{CPoint, NOW};
+
+    /// tangency-labs/solidcraft#255: a trim whose image misses the bound at the middle of
+    /// a piece that does not clear is refused there, not after [`MAX_PIECES`] pieces. On a
+    /// plane spanning 600 x 3 over the unit square, the quadratic trim whose image has the
+    /// control points `(-1, 1) (0, -1) (1, 1)` about the square's centre is the parabola
+    /// `y = x^2` with `x = 2t - 1`: at its apex, `t = 0.5`, the middle of `[0, 1]`, its
+    /// radius is `1 / 2` and its speed `|(2, 4x)| = 2`. Neither clears a tolerance above
+    /// them, and the first piece, `[0, 1]`, is the only one enclosed.
+    #[test]
+    fn a_trim_whose_image_misses_the_bound_at_a_middle_is_refused_there() {
+        let k = Kernel::default();
+        let plane = Surface::from(
+            BSplineSurface::create_bilinear_surface(
+                Vec3::new(0.0, 0.0, 0.0),
+                Vec3::new(600.0, 0.0, 0.0),
+                Vec3::new(0.0, 3.0, 0.0),
+                Vec3::new(600.0, 3.0, 0.0),
+            )
+            .unwrap(),
+        );
+        let at = |x: f64, y: f64| Vec3::new(0.5 + x / 600.0, 0.5 + y / 3.0, 0.0);
+        let control = [at(-1.0, 1.0), at(0.0, -1.0), at(1.0, 1.0)];
+        let trim = BSplineCurve::create_canonical(&CanonicalData {
+            dim: 2,
+            degree: 2,
+            control_points: &control,
+            form: BSplineCurveForm::Unspecified,
+            knot_multiplicities: &[3, 3],
+            knots: &[0.0, 1.0],
+            knot_type: KnotType::Unspecified,
+            weights: None,
+            trim: None,
+        })
+        .unwrap();
+        for bound in [ImageBound::Radius(1.0), ImageBound::Speed(3.0)] {
+            let mut enclosed = 0;
+            let clears = image_clears(&k, &trim, &plane, 0.0, 1.0, bound, &mut enclosed).unwrap();
+            assert!(!clears, "{bound:?}");
+            assert_eq!(enclosed, 1, "{bound:?}");
+        }
+    }
+
+    /// tangency-labs/solidcraft#40550: a search that can only end at its budget ends as soon as
+    /// that is certain. A straight trim across the unit square in `n` equal knot spans has the
+    /// speed 1 on it. Against a bound of 1 no piece clears (its enclosure reaches below 1) and
+    /// none is refuted (it reaches above), so each piece enclosed leaves two: once `e` are, there
+    /// are `n + 2 e` in all. With `n = 1400` that passes [`MAX_PIECES`] at `e = 1349`, and the
+    /// search ends as it takes up the next, its 1350th. Against a bound of 1/2 every piece
+    /// clears, and a trim of exactly
+    /// [`MAX_PIECES`] spans still does.
+    #[test]
+    fn a_search_that_cannot_end_within_its_pieces_stops() {
+        let k = Kernel::default();
+        let plane = Surface::from(
+            BSplineSurface::create_bilinear_surface(
+                Vec3::new(0.0, 0.0, 0.0),
+                Vec3::new(1.0, 0.0, 0.0),
+                Vec3::new(0.0, 1.0, 0.0),
+                Vec3::new(1.0, 1.0, 0.0),
+            )
+            .unwrap(),
+        );
+        for (n, bound, clears, pieces) in [
+            (1400_u32, 1.0, false, 1350),
+            (1400, 0.5, true, 1400),
+            (4096, 0.5, true, MAX_PIECES),
+        ] {
+            let knots: Vec<f64> = (0..=n).map(|i| f64::from(i) / f64::from(n)).collect();
+            let control: Vec<Vec3> = knots.iter().map(|&t| Vec3::new(t, 0.5, 0.0)).collect();
+            let mut multiplicities = vec![1; knots.len()];
+            multiplicities[0] = 2;
+            *multiplicities.last_mut().unwrap() = 2;
+            let trim = BSplineCurve::create_canonical(&CanonicalData {
+                dim: 2,
+                degree: 1,
+                control_points: &control,
+                form: BSplineCurveForm::Unspecified,
+                knot_multiplicities: &multiplicities,
+                knots: &knots,
+                knot_type: KnotType::Unspecified,
+                weights: None,
+                trim: None,
+            })
+            .unwrap();
+            let mut enclosed = 0;
+            let bound = ImageBound::Speed(bound);
+            let got = image_clears(&k, &trim, &plane, 0.0, 1.0, bound, &mut enclosed).unwrap();
+            assert_eq!((got, enclosed), (clears, pieces), "{n} {bound:?}");
+        }
+    }
 
     /// A cubic with control points `points` (in a plane: z 0) and a knot at 0.5.
     fn cubic(points: [(f64, f64); 5]) -> BSplineCurve {
@@ -1235,49 +1471,5 @@ mod tests {
             assert_eq!(memo::get(&k, key).unwrap(), Some(clears), "{tol}: kept");
             assert_eq!(counted(&mut k, ask), first, "{tol}");
         }
-    }
-
-    /// A trim image whose queued pieces already pass the piece budget, none of which could end
-    /// the work first, is refused there without enclosing them, its stop polled as often as the
-    /// work up to the budget would have polled it: a stop at any of those polls stops it.
-    #[test]
-    fn a_trim_image_its_budget_dooms_is_refused_polling_as_its_work_would() {
-        let mut k = Kernel::default();
-        let mut b = crate::primitive::api_primitives::create_box(
-            &mut k,
-            crate::math::Point3::ZERO,
-            1.0,
-            1.0,
-            1.0,
-        )
-        .unwrap();
-        crate::topology::brep::p5::turn_to_nurbs_plain(&mut k, &mut b).unwrap();
-        let f = b.face_list()[0];
-        let surface = crate::topology::face::p2::surface(&b, f)
-            .unwrap()
-            .unwrap()
-            .clone();
-        let net = Nurbs::of(&as_b_spline(&k, &surface).unwrap().unwrap()).unwrap();
-        let (u0, u1) = (net.u[0], net.u[net.u.len() - 1]);
-        let (v0, v1) = (net.v[0], net.v[net.v.len() - 1]);
-        let at = |s: f64| (u0 + s * (u1 - u0), v0 + s * (v1 - v0));
-        let trim = cubic([at(0.2), at(0.35), at(0.5), at(0.65), at(0.8)]);
-        let curve = NurbsCurve::of(&trim).unwrap();
-        // no piece moves this fast: each is halved until the budget
-        let bound = ImageBound::Speed(1e12);
-        let ask = |k: &Kernel| image_clears_on(k, &curve, &net, 0.0, 1.0, bound);
-        let ((clears, enclosed), polls) = counted(&mut k, ask);
-        assert!(!clears);
-        assert_eq!(enclosed, MAX_PIECES + 1);
-        assert_eq!(polls, (MAX_PIECES + 1) as u64);
-        for n in [1, MAX_PIECES as u64 / 2, MAX_PIECES as u64 + 1] {
-            k.cancel = Some(CancelToken::after_polls(n));
-            assert!(
-                ask(&k).is_err_and(|e| e.is_cancelled()),
-                "stopped at poll {n}"
-            );
-        }
-        k.cancel = Some(CancelToken::after_polls(MAX_PIECES as u64 + 2));
-        assert_eq!(ask(&k).unwrap(), (false, MAX_PIECES + 1));
     }
 }

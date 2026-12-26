@@ -16,22 +16,24 @@ use std::sync::Mutex;
 pub(super) type Pcurves = R<(Vec<Vec<Curve2>>, [[f64; 2]; 2], bool, Option<BSurface>)>;
 
 /// The numbers of the record a face's pcurves read that earlier faces write: each of its edges'
-/// tolerance, pcurve tolerance (as bits) and whether it is noted raised, and each of its
-/// vertices' tolerance (as bits).
+/// tolerance, pcurve tolerance and the gap it is noted raised for, if it is (as bits), and each of
+/// its vertices' tolerance (as bits).
 #[derive(Clone, PartialEq, Eq)]
 struct Start {
-    edges: Vec<(u32, u64, u64, bool)>,
+    edges: Vec<(u32, u64, u64, Option<u64>)>,
     vertices: Vec<(u32, u64)>,
 }
 
 /// What a face's pcurves wrote: its edges and vertices as [`Start`] holds them, its face, whether
-/// it was reseamed, the loops it left touching and the counts it added.
+/// it was reseamed, the loops it left touching, the farthest an edge of it lies off it
+/// ([`Assembly::off_a_face`]) and the counts it added.
 #[derive(Clone)]
 struct Wrote {
     end: Start,
     face: FaceB,
     reseamed: bool,
     left_touching: Vec<(u64, P3)>,
+    off_a_face: f64,
     counts: [usize; 4],
 }
 
@@ -96,14 +98,15 @@ const COPIES: usize = 8;
 
 impl Assembly<'_> {
     fn start_of(&self, fi: usize) -> Start {
-        let (mut edges, mut vertices): (Vec<(u32, u64, u64, bool)>, Vec<u32>) = (Vec::new(), Vec::new());
+        let (mut edges, mut vertices): (Vec<(u32, u64, u64, Option<u64>)>, Vec<u32>) = (Vec::new(), Vec::new());
         let Some(face) = self.faces.get(fi) else { return Start { edges, vertices: Vec::new() } };
         for l in &face.loops {
             match l {
                 Bound::Edges(es) => {
                     for &(e, _) in es {
                         let Some(x) = self.edges.get(e as usize) else { continue };
-                        edges.push((e, x.tolerance.to_bits(), x.pcurve_tolerance.to_bits(), self.raised_edges.contains(&e)));
+                        let raised = self.raised_edges.get(&e).map(|gap| gap.to_bits());
+                        edges.push((e, x.tolerance.to_bits(), x.pcurve_tolerance.to_bits(), raised));
                         vertices.extend(x.vertices);
                     }
                 }
@@ -126,7 +129,10 @@ impl Assembly<'_> {
     fn made(&mut self, fi: usize) -> Option<Done> {
         let start = self.start_of(fi);
         let (counts, touching) = (self.counts(), self.loops_left_touching.len());
+        let off_before = std::mem::replace(&mut self.off_a_face, 0.0);
         let pcurves = self.face_pcurves(fi);
+        let off_a_face = std::mem::replace(&mut self.off_a_face, off_before);
+        self.off_a_face = self.off_a_face.max(off_a_face);
         let after = self.counts();
         let left_touching = self.loops_left_touching.get(touching..).map(<[_]>::to_vec).unwrap_or_default();
         let wrote = Wrote {
@@ -134,6 +140,7 @@ impl Assembly<'_> {
             face: self.faces.get(fi)?.clone(),
             reseamed: self.reseamed.contains(&fi),
             left_touching,
+            off_a_face,
             counts: [0, 1, 2, 3].map(|i| after.get(i).copied().unwrap_or(0).saturating_sub(counts.get(i).copied().unwrap_or(0))),
         };
         Some(Done { start, pcurves, wrote })
@@ -145,8 +152,8 @@ impl Assembly<'_> {
             if let Some(x) = self.edges.get_mut(e as usize) {
                 (x.tolerance, x.pcurve_tolerance) = (f64::from_bits(tolerance), f64::from_bits(pcurve_tolerance));
             }
-            if raised {
-                self.raised_edges.insert(e);
+            if let Some(gap) = raised {
+                self.raised_edges.insert(e, f64::from_bits(gap));
             } else {
                 self.raised_edges.remove(&e);
             }
@@ -163,6 +170,7 @@ impl Assembly<'_> {
             self.reseamed.insert(fi);
         }
         self.loops_left_touching.extend(wrote.left_touching.iter().copied());
+        self.off_a_face = self.off_a_face.max(wrote.off_a_face);
         let [a, b, c, d] = wrote.counts;
         self.patches_extended += a;
         self.sides_in_vertices += b;

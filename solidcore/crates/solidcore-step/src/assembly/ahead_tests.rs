@@ -134,6 +134,41 @@ fn a_face_whose_numbers_moved_after_it_was_made_ahead_is_made_again_in_order() {
     assert_eq!(numbers(&ahead), numbers(&alone));
 }
 
+/// A face made ahead brings along how far its edges lie off it: the gap each edge is noted raised
+/// for, which grows from one of its faces to the next, and the farthest of them all. Here the
+/// planes at the box's top and at one side lie off it, by less and by more, with an edge between.
+#[test]
+fn a_face_made_ahead_brings_its_edges_gaps_along() {
+    let parts = |beside| {
+        let (mut asm, faces) = box_parts(beside).unwrap();
+        for (fi, axis, off) in [(1, 2, 1e-4), (5, 0, 3e-4)] {
+            let BSurface::Plane { origin, .. } = &mut asm.faces[fi].surface else { panic!("a plane") };
+            origin[axis] += off;
+        }
+        (asm, faces)
+    };
+    let gaps = |asm: &Assembly<'_>| {
+        let raised: Vec<(u32, u64)> = asm.raised_edges.iter().map(|(&e, gap)| (e, gap.to_bits())).collect();
+        (raised, asm.off_a_face.to_bits())
+    };
+    let (mut alone, faces) = parts(None);
+    let pcurves: Vec<String> = (0..6).map(|fi| format!("{:?}", alone.face_pcurves(fi))).collect();
+    assert_eq!(alone.raised_edges.len(), 7, "the edges of the two faces that lie off");
+    assert!((alone.off_a_face - 3e-4).abs() < 1e-9, "{}", alone.off_a_face);
+    for beside in [&Threads as &dyn Beside, &InTurn] {
+        let (mut ahead, _) = parts(Some(beside));
+        ahead.faces_ahead();
+        assert_eq!(ahead.off_a_face, 0.0, "nothing is written before its face's turn");
+        for (fi, made) in pcurves.iter().enumerate() {
+            assert!(ahead.ahead.done.contains_key(&fi), "face {fi}");
+            assert_eq!(&format!("{:?}", ahead.face_in_order(fi)), made, "face {fi}");
+        }
+        assert_eq!(gaps(&ahead), gaps(&alone));
+        let finished = |asm: Assembly<'_>| format!("{:?}", asm.finish(0, "box".into(), vec![faces.clone()], Kind::Solid));
+        assert_eq!(finished(parts(Some(beside)).0), finished(parts(None).0));
+    }
+}
+
 /// Many faces at the same edges wait on each other in a chain, each on the one before it alone,
 /// and are still the faces made face by face.
 #[test]
