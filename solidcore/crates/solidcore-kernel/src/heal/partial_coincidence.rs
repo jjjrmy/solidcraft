@@ -2161,6 +2161,8 @@ impl RefusedReends {
         }
         let mut asks: Vec<(ReendKey, VertexId, VertexId, Point3, [EdgeId; 2])> = Vec::new();
         let mut seen = HashSet::new();
+        #[cfg(test)]
+        crate::beside::failing::look()?;
         for f in p1::faces(b, None)? {
             k.check_cancelled(OP)?;
             for loop_id in face2::loops(b, f, false, None)? {
@@ -2662,7 +2664,7 @@ fn fold_hairpins_round(
 ) -> Result<bool> {
     let mut any = false;
     let mut refused = RefusedReends::default();
-    refused.plan_ahead(k, b)?;
+    crate::beside::found_ahead(refused.plan_ahead(k, b))?;
     let faces = p1::faces(b, None)?;
     for f in faces {
         k.check_cancelled(OP)?;
@@ -4084,6 +4086,36 @@ mod tests {
         b.vertex_mut(v).unwrap().tolerance = tol;
         assert!(noted.iter().all(|key| !refused.was_refused(&b, key)));
         assert!(refused.refused.is_empty());
+    }
+
+    /// Where the look for re-ends to plan ahead fails, the round plans each in its turn as it
+    /// does without workers; a cancellation in it still stops the heal.
+    #[test]
+    fn a_failed_look_for_reends_ahead_folds_as_without_workers() {
+        use super::{invalid, SolidError, OP};
+        let round = |serial: bool| {
+            let mut k = Kernel::default();
+            let (mut b, _) = pin_with_wide_top_corners(&mut k);
+            k.work_counters.reset();
+            if serial {
+                k.cancel = Some(crate::kernel::CancelToken::after_polls(u64::MAX));
+            }
+            let mut healed = super::Healed::default();
+            with_env(|env| super::fold_hairpins_round(&mut k, &mut b, env, &mut healed))
+                .map(|any| (any, format!("{healed:?}"), format!("{:?}", k.work_counters)))
+        };
+        if crate::beside::declines(&Kernel::default()) {
+            return;
+        }
+        let alone = round(true).unwrap();
+        let (folded, failed) =
+            crate::beside::failing::with(|| invalid("a failed look"), || round(false));
+        assert_eq!(failed, 1);
+        assert_eq!(folded.unwrap(), alone);
+        let (stopped, failed) =
+            crate::beside::failing::with(|| SolidError::cancelled(OP), || round(false));
+        assert_eq!(failed, 1);
+        assert!(stopped.is_err_and(|e| e.is_cancelled()));
     }
 
     /// A split hairpin that its certification refuses costs no copy of the body (#32995), as a

@@ -2096,40 +2096,60 @@ pub fn collapse_short_edges(
 
 /// The squeezes a pass of [`collapse_short_edges`] would try on `b` as it is, whose neighbours it
 /// would certify: each candidate edge (as the pass picks them) whose bound is within its
-/// tolerance, with its two vertices and the point they would meet at.
+/// tolerance, with its two vertices and the point they would meet at. An edge that cannot be
+/// read is left to the pass.
+///
+/// # Errors
+///
+/// A cancellation or a spent work budget.
 fn squeeze_asks(
     k: &Kernel,
     b: &Brep,
     dirty: Option<&BTreeSet<VertexId>>,
     targets: &[(VertexId, Point3)],
-) -> Result<Vec<(EdgeId, VertexId, VertexId, Point3)>> {
+) -> Result<Vec<SqueezeAsk>> {
     let mut asks = Vec::new();
-    for e in p1::edges(b, None)? {
+    for e in crate::beside::found_ahead(p1::edges(b, None))? {
         k.check_cancelled(OP)?;
-        if b.edge(e).is_err() {
-            continue;
-        }
-        let Some((v, w)) = ends(b, e)? else {
-            continue;
-        };
-        if dirty.is_some_and(|d| !d.contains(&v) && !d.contains(&w)) {
-            continue;
-        }
-        let (pv, pw) = (vertex::point(b, v)?, vertex::point(b, w)?);
-        if !within(bounds::points(pv, pw)?, edge::tolerance(b, e)?) {
-            continue;
-        }
-        let p = targets
-            .iter()
-            .find(|(x, _)| *x == v || *x == w)
-            .map_or_else(|| midpoint(pv, pw), |(_, p)| *p);
-        if !matches!(short_edge_bound(b, e, Some(p))?, Ok(bound) if within(bound, edge::tolerance(b, e)?))
-        {
-            continue;
-        }
-        asks.push((e, v, w, p));
+        asks.extend(crate::beside::found_ahead(squeeze_ask(
+            b, e, dirty, targets,
+        ))?);
     }
     Ok(asks)
+}
+
+/// A squeeze to work out ahead: the edge, its two vertices and the point they would meet at.
+type SqueezeAsk = (EdgeId, VertexId, VertexId, Point3);
+
+/// [`squeeze_asks`] of the one edge `e`.
+fn squeeze_ask(
+    b: &Brep,
+    e: EdgeId,
+    dirty: Option<&BTreeSet<VertexId>>,
+    targets: &[(VertexId, Point3)],
+) -> Result<Option<SqueezeAsk>> {
+    #[cfg(test)]
+    crate::beside::failing::look()?;
+    if b.edge(e).is_err() {
+        return Ok(None);
+    }
+    let Some((v, w)) = ends(b, e)? else {
+        return Ok(None);
+    };
+    if dirty.is_some_and(|d| !d.contains(&v) && !d.contains(&w)) {
+        return Ok(None);
+    }
+    let (pv, pw) = (vertex::point(b, v)?, vertex::point(b, w)?);
+    if !within(bounds::points(pv, pw)?, edge::tolerance(b, e)?) {
+        return Ok(None);
+    }
+    let p = targets
+        .iter()
+        .find(|(x, _)| *x == v || *x == w)
+        .map_or_else(|| midpoint(pv, pw), |(_, p)| *p);
+    let bound = short_edge_bound(b, e, Some(p))?;
+    let tolerance = edge::tolerance(b, e)?;
+    Ok(matches!(bound, Ok(bound) if within(bound, tolerance)).then_some((e, v, w, p)))
 }
 
 /// The two edges of a face bounded by one loop of two uses of two different edges between the
@@ -4908,6 +4928,39 @@ mod tests {
         let alone = heal(true);
         assert!(alone.0, "the thin box's short edges are squeezed");
         assert_eq!(heal(false), alone);
+    }
+
+    /// Where the look for squeezes to work out ahead fails, the pass does what it does without
+    /// workers; a cancellation in it still stops the heal.
+    #[test]
+    fn a_failed_look_for_squeezes_ahead_heals_as_without_workers() {
+        use super::*;
+        use crate::topology::brep::p3::edit_brep;
+        let heal = |serial: bool| {
+            let mut k = Kernel::default();
+            let mut b = thin_box(&mut k);
+            if serial {
+                k.cancel = Some(crate::kernel::CancelToken::after_polls(u64::MAX));
+            }
+            let mut healed = Healed::default();
+            edit_brep(&mut k, &mut b, |k, b, scope| {
+                collapse_short_edges(k, b, scope.env, &[], &mut healed)
+            })
+            .map(|any| (any, b.edge_list().len(), format!("{healed:?}")))
+        };
+        if crate::beside::declines(&Kernel::default()) {
+            return;
+        }
+        let alone = heal(true).unwrap();
+        assert!(alone.0, "the thin box's short edges are squeezed");
+        let (healed, failed) =
+            crate::beside::failing::with(|| invalid("a failed look"), || heal(false));
+        assert!(failed >= 12, "every edge of the box: {failed}");
+        assert_eq!(healed.unwrap(), alone);
+        let (stopped, failed) =
+            crate::beside::failing::with(|| SolidError::cancelled(OP), || heal(false));
+        assert_eq!(failed, 1);
+        assert!(stopped.is_err_and(|e| e.is_cancelled()));
     }
 
     /// Neighbours worked out ahead are given only for the B-rep as it was when they were worked
